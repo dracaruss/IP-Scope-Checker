@@ -28,7 +28,11 @@ At the end of each run the tool lists the client's domains for your DNS and mail
 
 ## Government clouds
 
-Anything in a US government cloud or network is a hard stop. That covers Azure Government and its DoD regions, Microsoft 365 GCC High and DoD, AWS GovCloud, Oracle Government Cloud, .mil and .gov domains, and address space registered to the Department of Defense. These show as DO NOT TEST with a GOV CLOUD tag, and the tool never sends them any traffic. It spots them by hostname, by registry owner, and by the IP ranges Microsoft and AWS publish for their government regions. Those ranges are downloaded once a week and cached. If the download fails, the tool warns you that bare IPs in those clouds will not be caught.
+Anything in a US government cloud or network is a hard stop.  
+
+It tells you the government cloud safety check is active and working with a current dataset. The tool successfully loaded 990 published prefixes for Azure Government, the DoD regions, Microsoft 365 GCC High and DoD, and AWS GovCloud, and the 2026-12-08 date means they are fresh rather than stale. So any bare IP in those government clouds will be caught and flagged as a hard stop, which is the healthy state rather than the warning you would see if the download had failed.  
+
+That covers Azure Government and its DoD regions, Microsoft 365 GCC High and DoD, AWS GovCloud, Oracle Government Cloud, .mil and .gov domains, and address space registered to the Department of Defense. These show as DO NOT TEST with a GOV CLOUD tag, and the tool never sends them any traffic. It spots them by hostname, by registry owner, and by the IP ranges Microsoft and AWS publish for their government regions. Those ranges are downloaded once a week and cached. If the download fails, the tool warns you that bare IPs in those clouds will not be caught.
 
 ## Useful options
 
