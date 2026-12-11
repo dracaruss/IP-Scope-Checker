@@ -1463,7 +1463,33 @@ def print_summary(targets, outdir):
     if take:
         s.append(f"   {take} possible takeovers", style="bold white on red")
     console.print(Panel(s, title="Summary", border_style="cyan", title_align="left"))
-    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json)[/]")
+    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json, ips.txt, mail_domains.txt)[/]")
+
+
+def collect_scan_ips(targets):
+    """Unique public IPs across every target, resolved from hostnames and URLs too, for pasting
+    into a UDP or port scanner. Government hard-stop targets and private or unreachable addresses
+    are left out, so what you get is the set that is both reachable and allowed to be scanned."""
+    seen, out = set(), []
+    for t in targets:
+        if t.gov:
+            continue
+        for ip in t.ips:
+            if is_ip(ip) and not is_private(ip) and ip not in seen:
+                seen.add(ip)
+                out.append(ip)
+    out.sort(key=lambda ip: (ipaddress.ip_address(ip).version, ipaddress.ip_address(ip)))
+    return out
+
+
+def print_scan_ips(ips, outdir):
+    body = Text()
+    body.append(f"{len(ips)} unique IPs, resolved from every hostname and URL in scope.\n", style="bold cyan")
+    body.append(f"Saved one per line to {outdir}/ips.txt, ready for: ", style="dim")
+    body.append("udpx -tf ips.txt -c 128 -w 1000", style="white")
+    console.print()
+    console.print(Panel(body, title="[bold cyan]IP list for UDP and port scanning[/]", border_style="cyan",
+                        title_align="left"))
 
 
 def write_csv(targets, path):
@@ -1682,6 +1708,10 @@ def main():
     print_mail_domains(mclient, mother, outdir)
     with open(os.path.join(outdir, "mail_domains.txt"), "w") as fh:
         fh.write("".join(d + "\n" for d in sorted(mclient)))
+    scan_ips = collect_scan_ips(targets)
+    with open(os.path.join(outdir, "ips.txt"), "w") as fh:
+        fh.write("".join(ip + "\n" for ip in scan_ips))
+    print_scan_ips(scan_ips, outdir)
     write_csv(targets, os.path.join(outdir, "results.csv"))
     with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump([asdict(t) for t in targets], fh, indent=2, default=str)
