@@ -1466,7 +1466,7 @@ def print_summary(targets, outdir):
     if take:
         s.append(f"   {take} possible takeovers", style="bold white on red")
     console.print(Panel(s, title="Summary", border_style="cyan", title_align="left"))
-    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json, ips.txt, ips4.txt, wordpress_targets.txt, mail_domains.txt)[/]")
+    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, attack_surface.txt, results.csv, results.json, ips.txt, ips4.txt, wordpress_targets.txt, mail_domains.txt)[/]")
 
 
 def collect_scan_ips(targets):
@@ -1548,6 +1548,165 @@ def print_wordpress(urls, outdir):
     body.append("wpprobe scan -f wordpress_targets.txt -t 20 -o results.csv", style="white")
     console.print()
     console.print(Panel(body, title="[bold magenta]WordPress targets[/]", border_style="magenta", title_align="left"))
+
+
+FQDN_FIND = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?(?:\.[a-z0-9_-]+)+", re.I)
+
+
+def run_subdomain_enum(roots, active, threads, timeout):
+    """Run subfinder and amass over the client root domains and return (hostnames, status line).
+    Passive by default; active adds amass brute force, which is slower and sends DNS queries that
+    reach the client's authoritative name servers. Only names that fall under one of the roots are
+    kept, so enumeration never wanders onto a domain the client does not own."""
+    roots = sorted({(r or "").strip().lower().rstrip(".") for r in roots if r})
+    names, status = set(), []
+    if not roots:
+        return names, "no client root domains to enumerate"
+    sub = find_tool(["subfinder"])
+    am = find_tool(["amass"])
+    if not sub and not am:
+        return names, "neither subfinder nor amass found, so subdomain enumeration was skipped"
+
+    def under_roots(n):
+        n = (n or "").strip().lower().rstrip(".")
+        return n if n and not is_ip(n) and any(n == r or n.endswith("." + r) for r in roots) else ""
+
+    if sub:
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as f:
+            f.write("\n".join(roots))
+            fn = f.name
+        try:
+            p = subprocess.run([sub, "-dL", fn, "-all", "-silent"], capture_output=True, text=True, timeout=900)
+            got = 0
+            for line in p.stdout.splitlines():
+                u = under_roots(line)
+                if u and u not in names:
+                    names.add(u)
+                    got += 1
+            status.append(f"subfinder found {got}")
+        except Exception as e:
+            status.append(f"subfinder failed ({type(e).__name__})")
+        finally:
+            os.unlink(fn)
+    if am:
+        ok, before = 0, len(names)
+        for r in roots:
+            cmd = [am, "enum", "-d", r] + (["-active", "-brute"] if active else ["-passive"])
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800 if active else 420)
+                for line in p.stdout.splitlines():
+                    for m in FQDN_FIND.findall(line):
+                        u = under_roots(m)
+                        if u:
+                            names.add(u)
+                ok += 1
+            except Exception:
+                pass
+        status.append(f"amass {('active' if active else 'passive')} {ok}/{len(roots)} roots, +{len(names) - before} new"
+                      if ok else "amass failed")
+    return names, "; ".join(status)
+
+
+def expand_targets(existing, names, max_hosts):
+    """Build Target objects for enumerated names not already in scope. Returns the new targets."""
+    have = {t.host for t in existing} | {t.raw for t in existing}
+    new, seen = [], set()
+    for name in sorted(names):
+        if name in have or name in seen:
+            continue
+        seen.add(name)
+        try:
+            for t in parse_token(name, max_hosts):
+                new.append(t)
+        except ValueError:
+            pass
+    return new
+
+
+# --------------------------------------------------------------------------
+# Attack surface summary (client deliverable)
+# --------------------------------------------------------------------------
+SURFACE_CATS = [
+    ("client", "Directly exposed, client owned",
+     "These resolve to IP space registered to the client or leased to them. They are the core of the "
+     "external attack surface and the client's own responsibility to secure."),
+    ("provider", "Hosted on a cloud or hosting provider",
+     "Client resources running on a provider such as AWS, Azure, Google Cloud or a hosting company. "
+     "They are internet facing and part of the surface, testable under the provider's conditions."),
+    ("cdn", "Behind a CDN or WAF",
+     "Sites fronted by a shared edge such as Cloudflare or Akamai. The content is the client's but the "
+     "edge is shared, and the real origin server sits behind it."),
+    ("thirdparty", "Third-party and SaaS services",
+     "Platforms, email gateways and government cloud the client uses but does not host. Part of the "
+     "exposure picture, but not the client's own systems to patch directly."),
+    ("unreachable", "Known names that do not resolve",
+     "DNS or certificate names with no live host today. Not currently exposed, but recorded because a "
+     "dormant name can be revived or, in some cases, claimed by someone else."),
+]
+
+
+def attack_surface(targets):
+    cats = {k: [] for k, _, _ in SURFACE_CATS}
+    for t in targets:
+        if t.gov:
+            cats["thirdparty"].append(t)
+        elif t.tier == "green":
+            cats["client"].append(t)
+        elif t.tier == "blue":
+            cats["cdn" if t.provider_kind == "cdn" else "provider"].append(t)
+        elif t.tier == "red":
+            cats["thirdparty"].append(t)
+        else:
+            cats["unreachable"].append(t)
+    return cats
+
+
+def print_surface(cats, outdir):
+    live = sum(1 for k in ("client", "provider", "cdn", "thirdparty") for t in cats[k] if t.live == "live")
+    body = Text()
+    total = sum(len(v) for v in cats.values())
+    body.append(f"{total} unique hosts in the external attack surface, {live} live.\n", style="bold cyan")
+    for key, title, _ in SURFACE_CATS:
+        n = len(cats[key])
+        if n:
+            body.append(f"  {n:>4}  {title}\n", style="white")
+    body.append(f"Full client-ready write-up saved to {outdir}/attack_surface.txt", style="dim")
+    console.print()
+    console.print(Panel(body, title="[bold cyan]External attack surface[/]", border_style="cyan", title_align="left"))
+
+
+def write_surface(cats, path, args, started):
+    clients = ", ".join(args.client) or "the client"
+    lines = [f"External attack surface summary for {clients}",
+             f"Generated {started}", ""]
+    total = sum(len(v) for v in cats.values())
+    lines.append(f"Discovered {total} unique hosts across the provided scope and subdomain enumeration. "
+                 "Each host is grouped by what it is and who controls it, so the client can see which "
+                 "systems are theirs to secure and which belong to providers they rely on.")
+    lines.append("")
+    for key, title, why in SURFACE_CATS:
+        ts = cats[key]
+        if not ts:
+            continue
+        live = sum(1 for t in ts if t.live == "live")
+        lines.append(f"{title} ({len(ts)}, {live} live)")
+        lines.append(why)
+        for t in sorted(ts, key=lambda x: x.raw.lower()):
+            ip = t.primary_ip
+            owner = t.owner_label()[0]
+            bits = [t.raw]
+            if ip:
+                bits.append(ip)
+            if owner and owner not in ("", "lookup failed"):
+                bits.append(owner)
+            if t.open_ports:
+                bits.append("ports " + ",".join(map(str, t.open_ports)))
+            lines.append("  " + "  ".join(bits))
+        lines.append("")
+    lines.append("Note: this reflects what was reachable at the time of the scan. Ownership is inferred "
+                 "from registration and DNS records and should be confirmed with the client.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 def write_csv(targets, path):
@@ -1718,6 +1877,7 @@ def main():
     ap.add_argument("--no-external-tools", action="store_true", help="ignore httpx, dnsx and gowitness even if installed")
     ap.add_argument("--no-gov-ranges", action="store_true", help="skip downloading government cloud IP ranges")
     ap.add_argument("--refresh-gov-ranges", action="store_true", help="force a fresh download of government cloud IP ranges")
+    ap.add_argument("--no-expand", action="store_true", help="skip subdomain enumeration (by default the tool runs subfinder and amass active brute force over the client domains and classifies what it finds)")
     args = ap.parse_args()
     for c in list(args.client):
         args.client.remove(c)
@@ -1758,6 +1918,16 @@ def main():
 
     t0 = time.time()
     r.run(targets, outdir)
+    if not args.no_expand:
+        mclient_pre, _ = mail_domains(sort_targets(targets), r.clients, r.domains)
+        roots = {x for x in set(mclient_pre) | {registrable(d) for d in r.domains} if x}
+        console.print(f"[dim]Enumerating subdomains of {len(roots)} client root domain(s) with subfinder and amass...[/]")
+        names, estatus = run_subdomain_enum(roots, True, args.threads, args.timeout)
+        new = expand_targets(targets, names, args.max_hosts)
+        console.print(f"[dim]Subdomain enumeration: {estatus}. {len(new)} new host(s) to classify.[/]")
+        if new:
+            r.run(new, outdir)
+            targets += new
     targets = sort_targets(targets)
     print_table(targets, args)
     print_notes(targets)
@@ -1776,6 +1946,9 @@ def main():
     with open(os.path.join(outdir, "wordpress_targets.txt"), "w") as fh:
         fh.write("".join(u + "\n" for u in wp_urls))
     print_wordpress(wp_urls, outdir)
+    cats = attack_surface(targets)
+    write_surface(cats, os.path.join(outdir, "attack_surface.txt"), args, started)
+    print_surface(cats, outdir)
     write_csv(targets, os.path.join(outdir, "results.csv"))
     with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump([asdict(t) for t in targets], fh, indent=2, default=str)

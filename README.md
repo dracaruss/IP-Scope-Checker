@@ -26,13 +26,15 @@ Everything in your file is assumed to be in scope, so the colour only tells you 
 
 At the end of each run the tool lists the client's domains for your DNS and mail checks. It collects them from your scope file, your `-d` list, certificates, redirects and CNAMEs, and saves them to `mail_domains.txt` in the output folder. Domains it saw that do not obviously belong to the client are listed separately, so you can confirm them before reporting on them. You can feed the file straight into the mail tool with `for d in $(cat mail_domains.txt); do ./mailcheck.sh $d; done`.
 
+## Expanding the surface and the client report
+
+Subdomain enumeration is part of the core run and happens by default. The tool first classifies the scope you gave it to work out which domains are the client's, then runs subfinder and amass with active brute force over those domains, and finally resolves and classifies every discovered subdomain through the normal pipeline, so each new host gets the same ownership, liveness and verdict treatment and folds into every output. It enumerates only the domains confirmed as the client's, so it never wanders onto a domain the client does not own. If you want a quick scope-only pass without enumeration, add `--no-expand`. If neither subfinder nor amass is installed, enumeration is skipped with a note and the rest of the run continues.
+
+Every run, with or without expansion, also writes `attack_surface.txt`, a client-ready summary of the external attack surface. It groups every host by what it is and who controls it, which is the client's own exposed systems, systems hosted on a cloud or hosting provider, sites behind a CDN or WAF, third-party and SaaS services, and known names that no longer resolve. Each group carries a short explanation of what it means and why it matters, so the file can be handed to a client to show the full exposed footprint and which parts are theirs to fix. Ownership is inferred, so the file says so and advises confirming with the client.
+
 ## Government clouds
 
-Anything in a US government cloud or network is a hard stop.  
-
-It tells you the government cloud safety check is active and working with a current dataset. The tool successfully loaded 990 published prefixes for Azure Government, the DoD regions, Microsoft 365 GCC High and DoD, and AWS GovCloud, and the 2026-12-08 date means they are fresh rather than stale. So any bare IP in those government clouds will be caught and flagged as a hard stop, which is the healthy state rather than the warning you would see if the download had failed.  
-
-That covers Azure Government and its DoD regions, Microsoft 365 GCC High and DoD, AWS GovCloud, Oracle Government Cloud, .mil and .gov domains, and address space registered to the Department of Defense. These show as DO NOT TEST with a GOV CLOUD tag, and the tool never sends them any traffic. It spots them by hostname, by registry owner, and by the IP ranges Microsoft and AWS publish for their government regions. Those ranges are downloaded once a week and cached. If the download fails, the tool warns you that bare IPs in those clouds will not be caught.
+Anything in a US government cloud or network is a hard stop. That covers Azure Government and its DoD regions, Microsoft 365 GCC High and DoD, AWS GovCloud, Oracle Government Cloud, .mil and .gov domains, and address space registered to the Department of Defense. These show as DO NOT TEST with a GOV CLOUD tag, and the tool never sends them any traffic. It spots them by hostname, by registry owner, and by the IP ranges Microsoft and AWS publish for their government regions. Those ranges are downloaded once a week and cached. If the download fails, the tool warns you that bare IPs in those clouds will not be caught.
 
 ## Useful options
 
@@ -41,6 +43,10 @@ Add `--screenshots` to capture each web page, `--shodan` to pull known ports and
 ## Output
 
 Each run creates a folder containing an HTML report that you can filter by colour, along with CSV and JSON versions of the results. If httpx, dnsx or gowitness are installed, the tool uses them automatically.
+
+The run also writes a plain list of every unique public IP in scope, one per line with no commas or other punctuation, resolved from any hostnames and URLs you supplied so that a mixed or URL-only scope still produces clean IPs. Government hard-stop targets and private or unreachable addresses are left out, so the list is only what is both reachable and allowed to be scanned. Two files are written: `ips.txt` holds every address including IPv6, and `ips4.txt` holds only the IPv4 addresses, which is the safe choice when your scanning host has no IPv6 route. Either is ready to paste straight into a UDP or port scanner, for example `udpx -tf ips4.txt -c 128 -w 1000`. If any host resolves to IPv6 only, meaning it has no IPv4 address at all, the tool lists it in a warning so you know it is absent from `ips4.txt` and would need an IPv6-capable scan host.
+
+The run also writes `wordpress_targets.txt`, a list of the targets that look like WordPress, ready for a WordPress scanner, for example `wpprobe scan -f wordpress_targets.txt -t 20 -o results.csv`. A target is flagged as WordPress when its page contains WordPress markers such as references to wp-content, wp-includes, wp-json or a WordPress generator tag, when httpx reports WordPress in its technology detection, or when a wp-login or wp-admin page is seen. The file holds URLs rather than IP addresses on purpose, because WordPress detection and reachability are name-based, and many of these sites sit behind shared Cloudflare or WP Engine addresses where a bare IP would serve the wrong site or none at all. Detection is signature-based, so it reliably catches the common cases but can miss a site that hides its WordPress markers behind a redirect or an access-denied page.
 
 ## Disclaimer
 
