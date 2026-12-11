@@ -1463,30 +1463,49 @@ def print_summary(targets, outdir):
     if take:
         s.append(f"   {take} possible takeovers", style="bold white on red")
     console.print(Panel(s, title="Summary", border_style="cyan", title_align="left"))
-    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json, ips.txt, mail_domains.txt)[/]")
+    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json, ips.txt, ips4.txt, mail_domains.txt)[/]")
 
 
 def collect_scan_ips(targets):
-    """Unique public IPs across every target, resolved from hostnames and URLs too, for pasting
-    into a UDP or port scanner. Government hard-stop targets and private or unreachable addresses
-    are left out, so what you get is the set that is both reachable and allowed to be scanned."""
-    seen, out = set(), []
+    """For pasting into a UDP or port scanner. Returns (all_ips, v4_ips, v6only_hosts).
+    all_ips is every unique public IP (IPv4 sorted first, then IPv6); v4_ips is the IPv4 subset;
+    v6only_hosts lists (raw, [ipv6...]) for any target that has a public IPv6 but no public IPv4,
+    so you can see what would be lost by scanning IPv4 only. Government hard-stop targets and
+    private or unreachable addresses are left out, resolved from hostnames and URLs too."""
+    seen, out4, out6, v6only = set(), [], [], []
     for t in targets:
         if t.gov:
             continue
-        for ip in t.ips:
-            if is_ip(ip) and not is_private(ip) and ip not in seen:
+        pub = [ip for ip in t.ips if is_ip(ip) and not is_private(ip)]
+        t4 = [ip for ip in pub if ipaddress.ip_address(ip).version == 4]
+        t6 = [ip for ip in pub if ipaddress.ip_address(ip).version == 6]
+        if t6 and not t4:
+            v6only.append((t.raw, t6))
+        for ip in t4 + t6:
+            if ip not in seen:
                 seen.add(ip)
-                out.append(ip)
-    out.sort(key=lambda ip: (ipaddress.ip_address(ip).version, ipaddress.ip_address(ip)))
-    return out
+                (out4 if ip in t4 else out6).append(ip)
+    out4.sort(key=ipaddress.ip_address)
+    out6.sort(key=ipaddress.ip_address)
+    return out4 + out6, out4, v6only
 
 
-def print_scan_ips(ips, outdir):
+def print_scan_ips(all_ips, v4_ips, v6only, outdir):
+    n6 = len(all_ips) - len(v4_ips)
     body = Text()
-    body.append(f"{len(ips)} unique IPs, resolved from every hostname and URL in scope.\n", style="bold cyan")
-    body.append(f"Saved one per line to {outdir}/ips.txt, ready for: ", style="dim")
-    body.append("udpx -tf ips.txt -c 128 -w 1000", style="white")
+    body.append(f"{len(all_ips)} unique IPs, resolved from every hostname and URL in scope.\n", style="bold cyan")
+    if n6:
+        body.append(f"{len(v4_ips)} IPv4 saved to {outdir}/ips4.txt, and all {len(all_ips)} "
+                    f"including {n6} IPv6 to {outdir}/ips.txt.\n", style="dim")
+    else:
+        body.append(f"Saved one per line to {outdir}/ips.txt and {outdir}/ips4.txt.\n", style="dim")
+    body.append("Ready for: ", style="dim")
+    body.append("udpx -tf ips4.txt -c 128 -w 1000", style="white")
+    if v6only:
+        body.append("\n\nIPv6-only hosts, with no IPv4, so they are NOT in ips4.txt and need an "
+                    "IPv6-capable scan host:\n", style="bold yellow")
+        for raw, v6 in v6only:
+            body.append(f"  {raw}   {', '.join(v6)}\n", style="yellow")
     console.print()
     console.print(Panel(body, title="[bold cyan]IP list for UDP and port scanning[/]", border_style="cyan",
                         title_align="left"))
@@ -1708,10 +1727,12 @@ def main():
     print_mail_domains(mclient, mother, outdir)
     with open(os.path.join(outdir, "mail_domains.txt"), "w") as fh:
         fh.write("".join(d + "\n" for d in sorted(mclient)))
-    scan_ips = collect_scan_ips(targets)
+    scan_all, scan_v4, v6only = collect_scan_ips(targets)
     with open(os.path.join(outdir, "ips.txt"), "w") as fh:
-        fh.write("".join(ip + "\n" for ip in scan_ips))
-    print_scan_ips(scan_ips, outdir)
+        fh.write("".join(ip + "\n" for ip in scan_all))
+    with open(os.path.join(outdir, "ips4.txt"), "w") as fh:
+        fh.write("".join(ip + "\n" for ip in scan_v4))
+    print_scan_ips(scan_all, scan_v4, v6only, outdir)
     write_csv(targets, os.path.join(outdir, "results.csv"))
     with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump([asdict(t) for t in targets], fh, indent=2, default=str)
