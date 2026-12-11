@@ -242,6 +242,8 @@ LOGIN_SIGS = [
 ]
 LOGIN_SIGS = [(n, re.compile(r, re.I)) for n, r in LOGIN_SIGS]
 PASSWORD_RE = re.compile(r"<input[^>]+type\s*=\s*[\"']?password", re.I)
+WP_RE = re.compile(r"/wp-content/|/wp-includes/|wp-json|wp-login\.php|wp-embed|"
+                   r"content=[\"']WordPress|name=[\"']generator[\"'][^>]*WordPress", re.I)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z]{2,63}$", re.I)
 
@@ -947,7 +949,7 @@ def parse_cert(der, port):
 
 
 def fetch(url, timeout):
-    res = dict(url=url, status=None, title="", server="", final_url="", length=0, logins=[], auth="", tech=[], error="")
+    res = dict(url=url, status=None, title="", server="", final_url="", length=0, logins=[], auth="", tech=[], wordpress=False, error="")
     if not requests:
         res["error"] = "requests not installed"
         return res
@@ -967,6 +969,7 @@ def fetch(url, timeout):
         chain = " ".join([h.headers.get("Location", "") for h in r.history] + [r.url])
         blob = f"{text}\n{hdrs}\n{chain}"
         hits = [name for name, rx in LOGIN_SIGS if rx.search(blob)]
+        res["wordpress"] = bool(WP_RE.search(blob))
         if PASSWORD_RE.search(text) and not hits:
             hits.append("Login form")
         wa = r.headers.get("WWW-Authenticate", "")
@@ -1463,7 +1466,7 @@ def print_summary(targets, outdir):
     if take:
         s.append(f"   {take} possible takeovers", style="bold white on red")
     console.print(Panel(s, title="Summary", border_style="cyan", title_align="left"))
-    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json, ips.txt, ips4.txt, mail_domains.txt)[/]")
+    console.print(f"[dim]Reports written to[/] [bold]{outdir}/[/] [dim](report.html, results.csv, results.json, ips.txt, ips4.txt, wordpress_targets.txt, mail_domains.txt)[/]")
 
 
 def collect_scan_ips(targets):
@@ -1509,6 +1512,42 @@ def print_scan_ips(all_ips, v4_ips, v6only, outdir):
     console.print()
     console.print(Panel(body, title="[bold cyan]IP list for UDP and port scanning[/]", border_style="cyan",
                         title_align="left"))
+
+
+def is_wordpress_web(w):
+    """One web result looks like WordPress, from page markers, httpx tech, or the login signature."""
+    return (w.get("wordpress") or "WordPress login" in w.get("logins", [])
+            or any("wordpress" in str(x).lower() for x in w.get("tech", [])))
+
+
+def collect_wordpress(targets):
+    """One URL per target that looks like WordPress, for feeding a WordPress scanner. Targets are
+    URLs, not IPs: WordPress detection and reachability are name-based, and many of these sites sit
+    behind shared Cloudflare or WP Engine addresses where a bare IP serves the wrong site or none."""
+    out, seen = [], set()
+    for t in targets:
+        if t.gov:
+            continue
+        wp = [w for w in t.web if w.get("status") is not None and is_wordpress_web(w)]
+        if not wp:
+            continue
+        pick = next((w["url"] for w in wp if w["url"].startswith("https")), wp[0]["url"])
+        key = pick.rstrip("/")
+        if key not in seen:
+            seen.add(key)
+            out.append(pick)
+    return out
+
+
+def print_wordpress(urls, outdir):
+    if not urls:
+        return
+    body = Text()
+    body.append(f"{len(urls)} target(s) look like WordPress.\n", style="bold magenta")
+    body.append(f"Saved as URLs, one per line, to {outdir}/wordpress_targets.txt, ready for: ", style="dim")
+    body.append("wpprobe scan -f wordpress_targets.txt -t 20 -o results.csv", style="white")
+    console.print()
+    console.print(Panel(body, title="[bold magenta]WordPress targets[/]", border_style="magenta", title_align="left"))
 
 
 def write_csv(targets, path):
@@ -1733,6 +1772,10 @@ def main():
     with open(os.path.join(outdir, "ips4.txt"), "w") as fh:
         fh.write("".join(ip + "\n" for ip in scan_v4))
     print_scan_ips(scan_all, scan_v4, v6only, outdir)
+    wp_urls = collect_wordpress(targets)
+    with open(os.path.join(outdir, "wordpress_targets.txt"), "w") as fh:
+        fh.write("".join(u + "\n" for u in wp_urls))
+    print_wordpress(wp_urls, outdir)
     write_csv(targets, os.path.join(outdir, "results.csv"))
     with open(os.path.join(outdir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump([asdict(t) for t in targets], fh, indent=2, default=str)
