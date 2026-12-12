@@ -1003,6 +1003,9 @@ class Runner:
         self.ext = not args.no_external_tools
         self.httpx = find_tool(["httpx-toolkit", "httpx"], must_contain="projectdiscovery") if self.ext else None
         self.dnsx = find_tool(["dnsx"]) if self.ext else None
+        self.subfinder = find_tool(["subfinder"]) if self.ext else None
+        self.amass = find_tool(["amass"]) if self.ext else None
+        self.gowitness = find_tool(["gowitness"]) if self.ext else None
         self.prefetched = {}
 
     # phase 1: passive
@@ -1103,7 +1106,7 @@ class Runner:
     def screenshots(self, targets, outdir, progress):
         shot_dir = os.path.join(outdir, "screenshots")
         os.makedirs(shot_dir, exist_ok=True)
-        gw = find_tool(["gowitness"]) if self.ext else None
+        gw = self.gowitness
         gw_v3 = False
         if gw:
             try:
@@ -1154,19 +1157,21 @@ class Runner:
         with cf.ThreadPoolExecutor(max_workers=4) as ex:
             list(ex.map(shoot, jobs))
 
-    def run(self, targets, outdir):
-        cols = [TextColumn("[bold cyan]{task.description}"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn()]
+    def run(self, targets, outdir, label=""):
+        cols = [TextColumn("[bold cyan]{task.description}"), BarColumn(), MofNCompleteColumn(),
+                TextColumn("[dim]{task.percentage:>3.0f}%"), TimeElapsedColumn()]
+        pre = f"{label}: " if label else ""
         with Progress(*cols, console=console, transient=True) as prog:
             if self.dnsx:
                 self.prefetched = dnsx_prefetch(self.dnsx, [t.host for t in targets if t.is_name], self.a.threads)
-            t1 = prog.add_task("Passive: DNS, ownership, PTR", total=len(targets))
+            t1 = prog.add_task(f"{pre}DNS, ownership, PTR", total=len(targets))
             with cf.ThreadPoolExecutor(max_workers=self.a.threads) as ex:
                 for f in cf.as_completed([ex.submit(self._safe, self.passive, t) for t in targets]):
                     prog.advance(t1)
             if not self.a.passive:
                 todo = [t for t in targets if not t.private and t.resolves and not t.gov
                         and not (self.a.skip_red_probe and t.tier == "red")]
-                t2 = prog.add_task("Active: ping, ports, web, TLS", total=len(todo))
+                t2 = prog.add_task(f"{pre}ping, ports, web, TLS", total=len(todo))
                 with cf.ThreadPoolExecutor(max_workers=self.a.threads) as ex:
                     for f in cf.as_completed([ex.submit(self._safe, self.active, t) for t in todo]):
                         prog.advance(t2)
@@ -1553,17 +1558,16 @@ def print_wordpress(urls, outdir):
 FQDN_FIND = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?(?:\.[a-z0-9_-]+)+", re.I)
 
 
-def run_subdomain_enum(roots, active, threads, timeout):
+def run_subdomain_enum(sub, am, roots, active, threads, timeout):
     """Run subfinder and amass over the client root domains and return (hostnames, status line).
-    Passive by default; active adds amass brute force, which is slower and sends DNS queries that
-    reach the client's authoritative name servers. Only names that fall under one of the roots are
-    kept, so enumeration never wanders onto a domain the client does not own."""
+    sub and am are the tool paths found at startup (or None). Active adds amass brute force, which
+    is slower and sends DNS queries that reach the client's authoritative name servers. Only names
+    that fall under one of the roots are kept, so enumeration never wanders onto a domain the client
+    does not own."""
     roots = sorted({(r or "").strip().lower().rstrip(".") for r in roots if r})
     names, status = set(), []
     if not roots:
         return names, "no client root domains to enumerate"
-    sub = find_tool(["subfinder"])
-    am = find_tool(["amass"])
     if not sub and not am:
         return names, "neither subfinder nor amass found, so subdomain enumeration was skipped"
 
@@ -1571,39 +1575,82 @@ def run_subdomain_enum(roots, active, threads, timeout):
         n = (n or "").strip().lower().rstrip(".")
         return n if n and not is_ip(n) and any(n == r or n.endswith("." + r) for r in roots) else ""
 
-    if sub:
-        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as f:
-            f.write("\n".join(roots))
-            fn = f.name
+    # Enumeration has no knowable total, so instead of a percentage we show a live spinner with the
+    # current tool, the running count of names found and the elapsed time, so the user can see it is
+    # working and never looks hung. A ticker thread refreshes the elapsed time even when a tool is
+    # silent (amass can be), and a watchdog kills a tool that overruns its time budget.
+    state = {"label": "starting", "found": 0, "start": time.time(), "stop": False}
+
+    def kill_group(p):
+        # Kill the whole process group, not just the launched process, so a tool that spawned
+        # children (which would otherwise hold the output pipe open and block the reader past the
+        # time budget) is torn down completely. Falls back to a plain kill if groups are unsupported.
         try:
-            p = subprocess.run([sub, "-dL", fn, "-all", "-silent"], capture_output=True, text=True, timeout=900)
-            got = 0
-            for line in p.stdout.splitlines():
-                u = under_roots(line)
-                if u and u not in names:
-                    names.add(u)
-                    got += 1
-            status.append(f"subfinder found {got}")
-        except Exception as e:
-            status.append(f"subfinder failed ({type(e).__name__})")
-        finally:
-            os.unlink(fn)
-    if am:
-        ok, before = 0, len(names)
-        for r in roots:
-            cmd = [am, "enum", "-d", r] + (["-active", "-brute"] if active else ["-passive"])
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except Exception:
             try:
-                p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800 if active else 420)
-                for line in p.stdout.splitlines():
-                    for m in FQDN_FIND.findall(line):
-                        u = under_roots(m)
-                        if u:
-                            names.add(u)
-                ok += 1
+                p.kill()
             except Exception:
                 pass
-        status.append(f"amass {('active' if active else 'passive')} {ok}/{len(roots)} roots, +{len(names) - before} new"
-                      if ok else "amass failed")
+
+    def stream(cmd, budget):
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                 bufsize=1, start_new_session=True)
+        except Exception:
+            return False
+        killer = threading.Timer(budget, kill_group, args=(p,))
+        killer.start()
+        try:
+            for line in p.stdout:
+                for m in FQDN_FIND.findall(line):
+                    u = under_roots(m)
+                    if u:
+                        names.add(u)
+                state["found"] = len(names)
+        except Exception:
+            pass
+        finally:
+            killer.cancel()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                kill_group(p)
+        return True
+
+    with console.status("[cyan]Subdomain enumeration[/]", spinner="dots") as st:
+        def ticker():
+            while not state["stop"]:
+                el = int(time.time() - state["start"])
+                st.update(f"[cyan]Subdomain enumeration[/]  {state['label']}  |  {state['found']} found  |  "
+                          f"{el // 60}m{el % 60:02d}s")
+                time.sleep(1)
+        th = threading.Thread(target=ticker, daemon=True)
+        th.start()
+        try:
+            if sub:
+                state["label"] = f"subfinder on {len(roots)} root(s)"
+                before = len(names)
+                with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as f:
+                    f.write("\n".join(roots))
+                    fn = f.name
+                try:
+                    ok = stream([sub, "-dL", fn, "-all", "-silent"], 900)
+                    status.append(f"subfinder found {len(names) - before}" if ok else "subfinder failed")
+                finally:
+                    os.unlink(fn)
+            if am:
+                ok, before = 0, len(names)
+                for i, root in enumerate(roots, 1):
+                    state["label"] = f"amass {'active' if active else 'passive'} {i}/{len(roots)}: {root}"
+                    cmd = [am, "enum", "-d", root] + (["-active", "-brute"] if active else ["-passive"])
+                    if stream(cmd, 1800 if active else 420):
+                        ok += 1
+                status.append(f"amass {('active' if active else 'passive')} {ok}/{len(roots)} roots, "
+                              f"+{len(names) - before} new" if ok else "amass failed")
+        finally:
+            state["stop"] = True
+            th.join(timeout=2)
     return names, "; ".join(status)
 
 
@@ -1908,7 +1955,9 @@ def main():
     r = Runner(args)
     gov = "skipped, hostname and registry checks only" if args.no_gov_ranges else \
         load_gov_ranges(max(10, args.timeout * 5), args.refresh_gov_ranges)
-    tools = [f"httpx: {'yes' if r.httpx else 'no'}", f"dnsx: {'yes' if r.dnsx else 'no'}", f"gov ranges: {gov}"]
+    yn = lambda x: "yes" if x else "no"
+    tools = [f"subfinder: {yn(r.subfinder)}", f"amass: {yn(r.amass)}", f"httpx: {yn(r.httpx)}",
+             f"dnsx: {yn(r.dnsx)}", f"gowitness: {yn(r.gowitness)}", f"gov ranges: {gov}"]
     mode = "passive only" if args.passive else ("active, not probing DO NOT TEST targets" if args.skip_red_probe else "active")
     console.print(f"[dim]{len(targets)} targets | mode: {mode} | {' | '.join(tools)}[/]")
     if gov.startswith("unavailable"):
@@ -1917,17 +1966,22 @@ def main():
                       "NOT be caught. Check your connection and run again with --refresh-gov-ranges.[/]")
 
     t0 = time.time()
-    r.run(targets, outdir)
+    stages = "1/1" if args.no_expand else "1/3"
+    console.print(f"[bold cyan]Stage {stages}: classifying {len(targets)} scope target(s)[/]")
+    r.run(targets, outdir, label="Scope")
     if not args.no_expand:
         mclient_pre, _ = mail_domains(sort_targets(targets), r.clients, r.domains)
         roots = {x for x in set(mclient_pre) | {registrable(d) for d in r.domains} if x}
-        console.print(f"[dim]Enumerating subdomains of {len(roots)} client root domain(s) with subfinder and amass...[/]")
-        names, estatus = run_subdomain_enum(roots, True, args.threads, args.timeout)
+        console.print(f"[bold cyan]Stage 2/3: enumerating subdomains of {len(roots)} client root domain(s) "
+                      "with subfinder and amass[/]")
+        names, estatus = run_subdomain_enum(r.subfinder, r.amass, roots, True, args.threads, args.timeout)
         new = expand_targets(targets, names, args.max_hosts)
-        console.print(f"[dim]Subdomain enumeration: {estatus}. {len(new)} new host(s) to classify.[/]")
+        console.print(f"[dim]Subdomain enumeration done: {estatus}. {len(new)} new host(s) to classify.[/]")
         if new:
-            r.run(new, outdir)
+            console.print(f"[bold cyan]Stage 3/3: classifying {len(new)} discovered subdomain(s)[/]")
+            r.run(new, outdir, label="Subdomains")
             targets += new
+    console.print("[dim]Building report...[/]")
     targets = sort_targets(targets)
     print_table(targets, args)
     print_notes(targets)
